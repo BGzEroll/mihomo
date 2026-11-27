@@ -1,0 +1,239 @@
+name: Custom Alpha
+
+on:
+  schedule:
+    - cron: '23 19 * * *'
+  workflow_dispatch:
+  push:
+    branches: [Alpha]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-alpha
+  cancel-in-progress: false
+
+env:
+  GOTOOLCHAIN: local
+  SKIP_CONCURRENT_TEST: 1
+  SKIP_INTEROP_TEST: 1
+
+jobs:
+  prepare:
+    if: github.repository != 'MetaCubeX/mihomo' && github.ref == 'refs/heads/Alpha'
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.candidate.outputs.base }}
+      sha: ${{ steps.candidate.outputs.sha }}
+      upstream: ${{ steps.candidate.outputs.upstream }}
+      version: ${{ steps.candidate.outputs.version }}
+      tag: ${{ steps.candidate.outputs.tag }}
+      buildtime: ${{ steps.candidate.outputs.buildtime }}
+      go_version: ${{ steps.candidate.outputs.go_version }}
+      matrix: ${{ steps.candidate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: Alpha
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select candidate and Linux build targets
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(git rev-parse HEAD)
+          git fetch --no-tags https://github.com/MetaCubeX/mihomo.git Alpha
+          tip=$(git rev-parse FETCH_HEAD)
+          echo "Fork Alpha: $base"
+          echo "Upstream Alpha: $tip"
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            if ! git merge-base --is-ancestor "$tip" HEAD; then
+              git -c user.name='github-actions[bot]' \
+                  -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                  merge --no-edit "$tip"
+            elif [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+              echo "No upstream commits to merge."
+              exit 0
+            fi
+          fi
+          sha=$(git rev-parse HEAD)
+          tag="custom-alpha-$sha"
+          published=$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+          if [[ "$published" == false ]]; then
+            echo "Already released: $sha"
+            exit 0
+          fi
+          matrix=$(yq -o=json -I=0 '[.jobs.build.strategy.matrix.jobs[] | select(.goos == "linux" and (.goarch == "amd64" or .goarch == "arm64"))]' .github/workflows/build.yml)
+          jq -e 'any(.[]; .goarch == "amd64") and any(.[]; .goarch == "arm64")' <<< "$matrix"
+          go_version=$(yq -er '.jobs.build.steps | map(select(.name == "Set up Go")) | .[0].with.go-version' .github/workflows/build.yml)
+          {
+            echo "base=$base"
+            echo "sha=$sha"
+            echo "upstream=$(git merge-base HEAD "$tip")"
+            echo "version=custom-alpha-${sha:0:12}"
+            echo "tag=$tag"
+            echo "buildtime=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "go_version=$go_version"
+            echo "matrix=$matrix"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$sha" != "$base" ]]; then
+            git bundle create "$RUNNER_TEMP/alpha.bundle" HEAD "^$base"
+          fi
+
+      - name: Set up Go
+        if: steps.candidate.outputs.sha != ''
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: ${{ steps.candidate.outputs.go_version }}
+
+      - name: Test candidate
+        if: steps.candidate.outputs.sha != ''
+        run: |
+          CGO_ENABLED=0 go test ./... -count=1
+          CGO_ENABLED=0 go test ./... -tags with_gvisor -count=1
+          CGO_ENABLED=1 go test -race ./common/lru ./common/arc ./common/singleflight ./dns ./config ./hub/executor -count=1
+
+      - name: Save validated merge commit
+        if: steps.candidate.outputs.sha != '' && steps.candidate.outputs.sha != steps.candidate.outputs.base
+        uses: actions/upload-artifact@v7
+        with:
+          name: alpha-merge
+          path: ${{ runner.temp }}/alpha.bundle
+          if-no-files-found: error
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.sha != ''
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.prepare.outputs.matrix || '[]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.sha != needs.prepare.outputs.base
+        with:
+          name: alpha-merge
+          path: ${{ runner.temp }}
+
+      - name: Check out validated merge commit
+        if: needs.prepare.outputs.sha != needs.prepare.outputs.base
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          git fetch "$RUNNER_TEMP/alpha.bundle" HEAD
+          git checkout --detach "$SHA"
+
+      - name: Set up Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: ${{ matrix.target.goversion || needs.prepare.outputs.go_version }}
+
+      - name: Build Core
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.target.goos }}
+          GOARCH: ${{ matrix.target.goarch }}
+          GOAMD64: ${{ matrix.target.goamd64 }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILDTIME: ${{ needs.prepare.outputs.buildtime }}
+          OUTPUT: mihomo-${{ matrix.target.goos }}-${{ matrix.target.output }}
+        run: |
+          sudo update-ca-certificates
+          cp -f /etc/ssl/certs/ca-certificates.crt component/ca/ca-certificates.crt
+          go build -v -tags with_gvisor -trimpath -ldflags "-extldflags --static -X 'github.com/metacubex/mihomo/constant.Version=$VERSION' -X 'github.com/metacubex/mihomo/constant.BuildTime=$BUILDTIME' -w -s -buildid=" -o "$OUTPUT"
+          gzip -n "$OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.target.output }}
+          path: mihomo-linux-*.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BASE: ${{ needs.prepare.outputs.base }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      BUILDTIME: ${{ needs.prepare.outputs.buildtime }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        if: needs.prepare.outputs.sha != needs.prepare.outputs.base
+        with:
+          name: alpha-merge
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: release
+          merge-multiple: true
+
+      - name: Update Alpha and tag the verified commit
+        run: |
+          current=$(git ls-remote origin refs/heads/Alpha | cut -f1)
+          if [[ "$current" != "$BASE" && "$current" != "$SHA" ]]; then
+            echo "::error::Alpha moved from $BASE to $current while testing $SHA."
+            exit 1
+          fi
+          if [[ "$current" != "$SHA" ]]; then
+            git fetch "$RUNNER_TEMP/alpha.bundle" HEAD
+            git push origin "$SHA:refs/heads/Alpha"
+          fi
+          tagged=$(git ls-remote origin "refs/tags/$TAG" | cut -f1)
+          if [[ -z "$tagged" ]]; then
+            git push origin "$SHA:refs/tags/$TAG"
+          elif [[ "$tagged" != "$SHA" ]]; then
+            echo "::error::Tag $TAG points to $tagged instead of $SHA."
+            exit 1
+          fi
+
+      - name: Publish release and update latest
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$VERSION" > version.txt
+          sha256sum -- mihomo-linux-*.gz version.txt > checksums.txt
+          cat > "$RUNNER_TEMP/release.md" <<EOF
+          Custom Mihomo Alpha with opt-in DNS prefetch for all resident DNS answers.
+
+          - Upstream Alpha commit $UPSTREAM
+          - Custom Alpha commit $SHA
+          - Built at $BUILDTIME (UTC)
+          - Set prefetch-domain to true under dns. Refresh starts at half the original cache TTL.
+          EOF
+          draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+          if [[ "$draft" == false ]]; then
+            echo "Already released: $SHA"
+            exit 0
+          elif [[ "$draft" == true ]]; then
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release.md"
+            gh release upload "$TAG" --clobber mihomo-linux-*.gz version.txt checksums.txt
+          else
+            gh release create "$TAG" --verify-tag --draft --title "$VERSION" \
+              --notes-file "$RUNNER_TEMP/release.md" mihomo-linux-*.gz version.txt checksums.txt
+          fi
+          gh release edit "$TAG" --draft=false --latest

@@ -25,6 +25,7 @@ env:
   REGISTRY: docker.io
 jobs:
   build:
+    if: github.repository == 'MetaCubeX/mihomo'
     runs-on: ubuntu-latest
     strategy:
       matrix:

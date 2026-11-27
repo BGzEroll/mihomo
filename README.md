@@ -20,18 +20,18 @@
 
 ## DNS 全量主动预取
 
-本分支跟随官方 Mihomo Alpha，唯一新增的 Core 功能是 DNS 全量主动预取。默认关闭。开启 Mihomo DNS 服务后，可在现有配置的 `dns` 下添加下列字段。
+本分支跟随官方 Mihomo Alpha，唯一新增的 Core 功能是 DNS 全量主动预取。DNS 服务启用时，预取默认开启。可以通过以下配置关闭预取。
 
 ```yaml
 dns:
-  prefetch-domain: true
+  prefetch-domain: false
 ```
 
-真实 DNS 响应的剩余缓存有效期降到原 TTL 的 50% 时，后台会向原上游刷新。即使没有客户端再次访问，缓存中的条目也会继续刷新，直至自然淘汰或手动清除。后台刷新保留 LRU 和 ARC 的访问顺序及淘汰机制，失败时保留原响应和过期时间。
+真实 DNS 响应的剩余缓存有效期降到原 TTL 的 50% 时，后台会向原上游刷新。每个 Resolver 每秒扫描一次，最多并发刷新 64 条。即使没有客户端再次访问，缓存中的条目也会继续刷新，直至自然淘汰或手动清除。后台刷新保留 LRU 和 ARC 的访问顺序及淘汰机制，失败时保留原响应和过期时间，30 秒后可重试。
 
 ### 构建与下载
 
-`Custom Alpha` 每天检查官方 Alpha，也支持手动运行和向本仓库 Alpha 推送时运行。同步使用 Git Merge，测试、Race Detector 和所有 Linux amd64／arm64 构建通过后才推送合并结果并发布。遇到冲突或失败时，可在 Actions 日志查阅提交 SHA 和报错。解决冲突后可将合并提交推送到 Alpha，发布失败可从 Alpha 手动重试。
+`Custom Alpha` 每天检查官方 Alpha，也支持手动运行和向本仓库 Alpha 推送时运行。同步使用 Git Merge，测试、Race Detector 和所有 Linux amd64／arm64 构建通过后才推送合并结果并发布。遇到冲突或失败时，可在 Actions 日志查阅提交 SHA 和报错。解决冲突后可将合并提交推送到 Alpha。如果当前 Alpha 提交尚未成功发布，下一次定时运行会自动补发，也可从 Alpha 手动重试。
 
 首次使用时，在 GitHub 启用 Actions，将 `Alpha` 设为默认分支，并确保仓库规则允许工作流推送 Alpha 和创建发布标签。工作流使用内置 `GITHUB_TOKEN`。如果 GitHub 拒绝该令牌推送上游工作流文件的变更，可用有工作流权限的账号合并并推送该次更新。
 

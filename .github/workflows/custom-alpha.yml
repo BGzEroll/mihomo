@@ -49,15 +49,10 @@ jobs:
           tip=$(git rev-parse FETCH_HEAD)
           echo "Fork Alpha: $base"
           echo "Upstream Alpha: $tip"
-          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
-            if ! git merge-base --is-ancestor "$tip" HEAD; then
-              git -c user.name='github-actions[bot]' \
-                  -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-                  merge --no-edit "$tip"
-            elif [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
-              echo "No upstream commits to merge."
-              exit 0
-            fi
+          if [[ "$GITHUB_EVENT_NAME" != push ]] && ! git merge-base --is-ancestor "$tip" HEAD; then
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                merge --no-edit "$tip"
           fi
           sha=$(git rev-parse HEAD)
           tag="custom-alpha-$sha"
@@ -218,12 +213,12 @@ jobs:
           echo "$VERSION" > version.txt
           sha256sum -- mihomo-linux-*.gz version.txt > checksums.txt
           cat > "$RUNNER_TEMP/release.md" <<EOF
-          Custom Mihomo Alpha with opt-in DNS prefetch for all resident DNS answers.
+          Custom Mihomo Alpha with DNS prefetch for all resident DNS answers.
 
           - Upstream Alpha commit $UPSTREAM
           - Custom Alpha commit $SHA
           - Built at $BUILDTIME (UTC)
-          - Set prefetch-domain to true under dns. Refresh starts at half the original cache TTL.
+          - Prefetch starts at half the original cache TTL when the DNS service is enabled. Set prefetch-domain to false under dns to disable it.
           EOF
           draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)
           if [[ "$draft" == false ]]; then

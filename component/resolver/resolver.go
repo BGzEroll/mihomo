@@ -231,10 +231,10 @@ func ResolveECH(ctx context.Context, host string) ([]byte, error) {
 }
 
 func ClearCache() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ClearCache()
+	if r := DefaultResolver; r != nil {
+		r.ClearCache()
 	}
-	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
+	SystemResolver.ClearCache()
 }
 
 func ResetConnection() {

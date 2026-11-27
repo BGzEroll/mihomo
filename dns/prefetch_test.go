@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -295,11 +296,103 @@ func TestPrefetchSharesInflightQuery(t *testing.T) {
 	// A canceled caller still enters Singleflight before returning.
 	clientCtx, cancelClient := context.WithCancel(ctx)
 	cancelClient()
-	_, err := r.exchangeWithoutCache(clientCtx, query)
+	_, err := r.exchangeWithoutCache(clientCtx, query, 0, false)
 	require.ErrorIs(t, err, context.Canceled)
 	close(finish)
 	waitPrefetch(t, done)
 	require.EqualValues(t, 1, calls.Load())
+}
+
+type joinedQueryContext struct {
+	context.Context
+	joined chan struct{}
+}
+
+func (ctx joinedQueryContext) Done() <-chan struct{} {
+	// The resolver evaluates Done after registering the Singleflight waiter.
+	close(ctx.joined)
+	return ctx.Context.Done()
+}
+
+func TestPrefetchServesAndCachesClientMiss(t *testing.T) {
+	for _, algorithm := range []string{"lru", "arc"} {
+		for _, action := range []string{"evict", "clear before miss", "clear after miss", "new miss after clear", "newer entry"} {
+			t.Run(algorithm+"/"+action, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				started, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var calls atomic.Int32
+				r := NewResolverFromClient(prefetchTestClient(func(ctx context.Context, query *D.Msg) (*D.Msg, error) {
+					if calls.Add(1) == 1 {
+						close(started)
+					}
+					select {
+					case <-finish:
+						return prefetchReply(query, 600, 2), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}))
+				r.cache = Config{CacheAlgorithm: algorithm, CacheMaxSize: 1}.newCache()
+				query := prefetchQuestion("shared-miss.test.")
+				key := query.Question[0].String()
+				old := seedPrefetch(t, r, query, 2)
+				go func() {
+					defer close(done)
+					r.prefetchScan(ctx, old.nextRefresh)
+				}()
+				waitPrefetch(t, started)
+
+				if action == "clear before miss" {
+					r.ClearCache()
+				} else {
+					r.cache.GetWithExpire(key)
+					seedPrefetch(t, r, prefetchQuestion("eviction.test."), 300)
+				}
+				join := func() <-chan result {
+					joined := make(chan struct{})
+					replies := make(chan result, 1)
+					go func() {
+						msg, err := r.ExchangeContext(joinedQueryContext{ctx, joined}, query)
+						replies <- result{Msg: msg, Error: err}
+					}()
+					waitPrefetch(t, joined)
+					return replies
+				}
+				waiters := []<-chan result{join()}
+				var newer *cacheEntry
+				switch action {
+				case "clear after miss":
+					r.ClearCache()
+				case "new miss after clear":
+					r.ClearCache()
+					waiters = append(waiters, join())
+				case "newer entry":
+					newer = seedPrefetch(t, r, query, 300)
+				}
+				close(finish)
+				for _, waiter := range waiters {
+					reply := waitPrefetch(t, waiter)
+					require.NoError(t, reply.Error)
+					require.Equal(t, net.IPv4(192, 0, 2, 2), reply.Msg.Answer[0].(*D.A).A)
+				}
+				waitPrefetch(t, done)
+				require.EqualValues(t, 1, calls.Load())
+
+				entry, _, ok := r.cache.PeekWithExpire(key)
+				switch action {
+				case "clear after miss":
+					require.False(t, ok)
+				case "newer entry":
+					require.Same(t, newer, entry)
+				default:
+					require.True(t, ok)
+					require.Equal(t, net.IPv4(192, 0, 2, 2), entry.msg.Answer[0].(*D.A).A)
+					require.Same(t, old.query, entry.query)
+				}
+			})
+		}
+	}
 }
 
 func TestPrefetchSkipsForegroundQuery(t *testing.T) {
@@ -321,7 +414,7 @@ func TestPrefetchSkipsForegroundQuery(t *testing.T) {
 	query := prefetchQuestion("foreground.test.")
 	old := seedPrefetch(t, r, query, 2)
 	go func() {
-		_, err := r.exchangeWithoutCache(ctx, query)
+		_, err := r.exchangeWithoutCache(ctx, query, 0, true)
 		done <- err
 	}()
 	waitPrefetch(t, started)
@@ -332,10 +425,11 @@ func TestPrefetchSkipsForegroundQuery(t *testing.T) {
 }
 
 func TestPrefetchLimitsConcurrency(t *testing.T) {
+	require.Equal(t, 64, prefetchConcurrency)
 	var active, maxActive atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	started := make(chan struct{}, 8)
+	started := make(chan struct{}, prefetchConcurrency+2)
 	finish, done := make(chan struct{}), make(chan struct{})
 	r := NewResolverFromClient(prefetchTestClient(func(ctx context.Context, query *D.Msg) (*D.Msg, error) {
 		defer active.Add(-1)
@@ -349,8 +443,8 @@ func TestPrefetchLimitsConcurrency(t *testing.T) {
 		}
 		return prefetchReply(query, 600, 2), nil
 	}))
-	for _, name := range []string{"a.test.", "b.test.", "c.test.", "d.test.", "e.test.", "f.test."} {
-		seedPrefetch(t, r, prefetchQuestion(name), 2)
+	for i := 0; i < cap(started); i++ {
+		seedPrefetch(t, r, prefetchQuestion(fmt.Sprintf("worker-%d.test.", i)), 2)
 	}
 	go func() {
 		defer close(done)

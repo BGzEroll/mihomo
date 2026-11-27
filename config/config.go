@@ -509,6 +509,7 @@ func DefaultRawConfig() *RawConfig {
 		ETagSupport:       true,
 		DNS: RawDNS{
 			Enable:         false,
+			PrefetchDomain: true,
 			IPv6:           false,
 			UseHosts:       true,
 			UseSystemHosts: true,

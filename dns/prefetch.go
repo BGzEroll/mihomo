@@ -12,7 +12,7 @@ import (
 
 const (
 	prefetchInterval    = time.Second
-	prefetchConcurrency = 4
+	prefetchConcurrency = 64
 	prefetchRetryDelay  = 30 * time.Second
 )
 
@@ -91,27 +91,29 @@ func (r *Resolver) prefetch(ctx context.Context, key string, old *cacheEntry) {
 		return
 	}
 
-	r.group.DoIfIdle(key, func() (*D.Msg, error) {
+	r.group.DoIfIdle(key, func() (*exchangeResult, error) {
 		query := old.query.Copy()
 		query.Id = D.Id()
 		background := context.WithValue(ctx, prefetchContextKey{}, struct{}{})
 		queryCtx, cancel := context.WithTimeout(background, resolver.DefaultDNSTimeout)
 		defer cancel()
 		msg, cacheable, err := r.exchangeUpstream(queryCtx, query)
+		result := &exchangeResult{msg: msg}
 		if ctx.Err() != nil {
-			return msg, err
+			return result, err
 		}
 
 		match := func(current *cacheEntry) bool { return current == old }
-		if err == nil && cacheable {
-			if entry, nextExpire := newCacheEntry(old.query.Question[0], msg, old.query); entry != nil {
-				r.cache.ReplaceIf(key, match, entry, nextExpire)
-				return msg, nil
+		if err == nil {
+			result.prepareCache(old.query.Question[0], old.query, cacheable)
+			if cacheable && result.entry != nil {
+				r.cache.ReplaceIf(key, match, result.entry, result.expire)
+				return result, nil
 			}
 		}
 		retry := *old
 		retry.nextRefresh = time.Now().Add(prefetchRetryDelay)
 		r.cache.ReplaceIf(key, match, &retry, expire)
-		return msg, err
+		return result, err
 	})
 }

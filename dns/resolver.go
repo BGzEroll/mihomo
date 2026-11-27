@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/arc"
@@ -40,6 +41,27 @@ type result struct {
 	Error     error
 }
 
+type exchangeResult struct {
+	msg    *D.Msg
+	entry  *cacheEntry
+	expire time.Time
+	retry  int
+
+	// Protected by the resolver's cacheMu.
+	stored           bool
+	storedGeneration uint64
+}
+
+func (result *exchangeResult) prepareCache(q D.Question, query *D.Msg, cacheable bool) {
+	// Ordinary IP lookups also cache eligible synthetic responses.
+	if !cacheable {
+		query = nil
+	}
+	if cacheable || isIPRequest(q) {
+		result.entry, result.expire = newCacheEntry(q, result.msg, query)
+	}
+}
+
 type Resolver struct {
 	ipv6                  bool
 	ipv6Timeout           time.Duration
@@ -48,8 +70,10 @@ type Resolver struct {
 	fallbackDomainFilters []C.DomainMatcher
 	fallbackIPFilters     []C.IpMatcher
 	fallbackLazyQuery     bool
-	group                 singleflight.Group[*D.Msg]
+	group                 singleflight.Group[*exchangeResult]
 	cache                 dnsCache
+	cacheMu               sync.Mutex // serializes foreground cache writes with ClearCache
+	cacheGeneration       uint64
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
 	prefetchQueries       bool
@@ -160,12 +184,14 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	}
 	prefetch := ctx.Value(prefetchContextKey{}) != nil
 	continueFetch := false
+	var generation uint64
+	var cacheMiss bool
 	defer func() {
 		if !prefetch && (continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
-				_, _ = r.exchangeWithoutCache(ctx, m) // ignore result, just for putMsgToCache
+				_, _ = r.exchangeWithoutCache(ctx, m, generation, cacheMiss)
 			}()
 		}
 	}()
@@ -177,7 +203,10 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		// Upstream dialing can resolve a nameserver or proxy hostname.
 		get = r.cache.PeekWithExpire
 	}
+	r.cacheMu.Lock()
+	generation = r.cacheGeneration
 	entry, expireTime, hit := get(q.String())
+	r.cacheMu.Unlock()
 	if hit {
 		msg = entry.msg.Copy()
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
@@ -195,7 +224,8 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		msg, _, err = r.exchangeUpstream(ctx, m)
 		return
 	}
-	return r.exchangeWithoutCache(ctx, m)
+	cacheMiss = true
+	return r.exchangeWithoutCache(ctx, m, generation, cacheMiss)
 }
 
 func (r *Resolver) exchangeUpstream(ctx context.Context, m *D.Msg) (*D.Msg, bool, error) {
@@ -208,13 +238,14 @@ func (r *Resolver) exchangeUpstream(ctx context.Context, m *D.Msg) (*D.Msg, bool
 	return batchExchange(ctx, r.main, m)
 }
 
-// ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
-func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+// exchangeWithoutCache joins or starts a query without serving a cached response.
+func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg, generation uint64, cacheMiss bool) (*D.Msg, error) {
 	q := m.Question[0]
+	key := q.String()
 
 	retryNum := 0
 	retryMax := 3
-	fn := func() (result *D.Msg, err error) {
+	fn := func() (*exchangeResult, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
 		var query *D.Msg
@@ -222,28 +253,31 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 			query = m.Copy()
 		}
 
-		result, cacheable, err := r.exchangeUpstream(ctx, m)
+		msg, cacheable, err := r.exchangeUpstream(ctx, m)
 		if err != nil {
-			result = &D.Msg{}
-			result.Opcode = retryNum
+			result := &exchangeResult{retry: retryNum}
 			retryNum++
-			return
+			return result, err
 		}
-		// Keep the original optimistic caching behavior for IP lookups.
-		if !cacheable {
-			query = nil
-		}
-		if cacheable || isIPRequest(q) {
-			if entry, expire := newCacheEntry(q, result, query); entry != nil {
-				r.cache.SetWithExpire(q.String(), entry, expire)
-			}
-		}
-		return
+		result := &exchangeResult{msg: msg}
+		result.prepareCache(q, query, cacheable)
+		r.storeExchangeResult(key, result, generation, false)
+		return result, nil
 	}
 
-	ch := r.group.DoChan(q.String(), fn)
+	finish := func(result singleflight.Result[*exchangeResult]) {
+		if result.Err != nil {
+			if !result.Shared && result.Val.retry < retryMax {
+				r.group.DoChan(key, fn)
+			}
+		} else if cacheMiss && result.Shared {
+			// A real miss can cache a shared answer after eviction or a flush.
+			r.storeExchangeResult(key, result.Val, generation, true)
+		}
+	}
 
-	var result singleflight.Result[*D.Msg]
+	ch := r.group.DoChan(key, fn)
+	var result singleflight.Result[*exchangeResult]
 
 	select {
 	case result = <-ch:
@@ -253,30 +287,44 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 		case result = <-ch: // maybe ctxDone and chFinish in same time, get DoChan's result as much as possible
 			break
 		default:
-			go func() { // start a retrying monitor in background
-				result := <-ch
-				ret, err, shared := result.Val, result.Err, result.Shared
-				if err != nil && !shared && ret.Opcode < retryMax { // retry
-					r.group.DoChan(q.String(), fn)
-				}
-			}()
+			go func() { finish(<-ch) }()
 			return nil, ctx.Err()
 		}
 	}
 
-	ret, err, shared := result.Val, result.Err, result.Shared
-	if err != nil && !shared && ret.Opcode < retryMax { // retry
-		r.group.DoChan(q.String(), fn)
+	finish(result)
+	if result.Err != nil {
+		return nil, result.Err
+	}
+	if result.Shared {
+		return result.Val.msg.Copy(), nil
+	}
+	return result.Val.msg, nil
+}
+
+func (r *Resolver) storeExchangeResult(key string, result *exchangeResult, generation uint64, onlyIfMissing bool) {
+	if result.entry == nil {
+		return
 	}
 
-	if err == nil {
-		msg = ret
-		if shared {
-			msg = msg.Copy()
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	if r.cacheGeneration != generation || (result.stored && result.storedGeneration == generation) {
+		return
+	}
+
+	entry := result.entry
+	if onlyIfMissing {
+		if _, _, hit := r.cache.PeekWithExpire(key); hit {
+			return
 		}
+		// A reinserted entry needs a new identity even if it reuses an answer.
+		entryCopy := *entry
+		entry = &entryCopy
 	}
-
-	return
+	r.cache.SetWithExpire(key, entry, result.expire)
+	result.stored = true
+	result.storedGeneration = generation
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -410,7 +458,10 @@ func (r *Resolver) Invalid() bool {
 
 func (r *Resolver) ClearCache() {
 	if r != nil && r.cache != nil {
+		r.cacheMu.Lock()
 		r.cache.Clear()
+		r.cacheGeneration++
+		r.cacheMu.Unlock()
 	}
 }
 

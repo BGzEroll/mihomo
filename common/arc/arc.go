@@ -19,6 +19,13 @@ func WithSize[K comparable, V any](maxSize int) Option[K, V] {
 	}
 }
 
+// WithEvict calls onEvict under the cache lock when a resident entry is evicted.
+func WithEvict[K comparable, V any](onEvict func(K, V)) Option[K, V] {
+	return func(a *ARC[K, V]) {
+		a.onEvict = onEvict
+	}
+}
+
 type ARC[K comparable, V any] struct {
 	p     int
 	c     int
@@ -29,6 +36,8 @@ type ARC[K comparable, V any] struct {
 	mutex sync.Mutex
 	len   int
 	cache map[K]*entry[K, V]
+
+	onEvict func(K, V)
 }
 
 // New returns a new Adaptive Replacement Cache (ARC).
@@ -159,14 +168,16 @@ func (a *ARC[K, V]) Range(visit func(K, V)) {
 }
 
 // ReplaceIf updates a resident entry in place if match succeeds under the cache lock.
-func (a *ARC[K, V]) ReplaceIf(key K, match func(V) bool, value V, expires time.Time) {
+func (a *ARC[K, V]) ReplaceIf(key K, match func(V) bool, value V, expires time.Time) bool {
 	a.mutex.Lock()
 	defer a.mutex.Unlock()
 
 	if ent, ok := a.cache[key]; ok && !ent.ghost && match(ent.value) {
 		ent.value = value
 		ent.expires = expires.Unix()
+		return true
 	}
+	return false
 }
 
 // Len determines the number of currently cached entries.
@@ -242,21 +253,25 @@ func (a *ARC[K, V]) delLRU(list *list.List[*entry[K, V]]) {
 	list.Remove(lru)
 	a.len--
 	delete(a.cache, lru.Value.key)
+	a.notifyEvict(lru.Value)
 }
 
 func (a *ARC[K, V]) replace(ent *entry[K, V]) {
+	resident, ghost := a.t2, a.b2
 	if a.t1.Len() > 0 && ((a.t1.Len() > a.p) || (ent.ll == a.b2 && a.t1.Len() == a.p)) {
-		lru := a.t1.Back().Value
-		lru.value = lo.Empty[V]()
-		lru.ghost = true
-		a.len--
-		lru.setMRU(a.b1)
-	} else {
-		lru := a.t2.Back().Value
-		lru.value = lo.Empty[V]()
-		lru.ghost = true
-		a.len--
-		lru.setMRU(a.b2)
+		resident, ghost = a.t1, a.b1
+	}
+	lru := resident.Back().Value
+	a.notifyEvict(lru)
+	lru.value = lo.Empty[V]()
+	lru.ghost = true
+	a.len--
+	lru.setMRU(ghost)
+}
+
+func (a *ARC[K, V]) notifyEvict(ent *entry[K, V]) {
+	if !ent.ghost && a.onEvict != nil {
+		a.onEvict(ent.key, ent.value)
 	}
 }
 

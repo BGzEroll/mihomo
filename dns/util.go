@@ -82,8 +82,8 @@ func newCacheEntry(q D.Question, msg, query *D.Msg) (*cacheEntry, time.Time) {
 	expire := time.Now().Add(ttlDuration)
 	entry := &cacheEntry{msg: msg, query: query}
 	if query != nil {
-		// Both cache algorithms store expiry with second precision.
-		entry.nextRefresh = expire.Truncate(time.Second).Add(-ttlDuration / 2)
+		// Match cache expiry's second precision while keeping the monotonic clock.
+		entry.nextRefresh = expire.Add(-time.Duration(expire.Nanosecond()) - ttlDuration/2)
 	}
 	return entry, expire
 }

@@ -41,11 +41,21 @@ func prefetchReply(query *D.Msg, ttl uint32, last byte) *D.Msg {
 	return msg
 }
 
-func seedPrefetch(t *testing.T, r *Resolver, query *D.Msg, ttl uint32) *cacheEntry {
+func seedPrefetch(t testing.TB, r *Resolver, query *D.Msg, ttl uint32) *cacheEntry {
+	t.Helper()
+	return seedPrefetchAt(t, r, query, ttl, time.Time{})
+}
+
+func seedPrefetchAt(t testing.TB, r *Resolver, query *D.Msg, ttl uint32, when time.Time) *cacheEntry {
 	t.Helper()
 	entry, expire := newCacheEntry(query.Question[0], prefetchReply(query, ttl, 1), query)
 	require.NotNil(t, entry)
-	r.cache.SetWithExpire(query.Question[0].String(), entry, expire)
+	if !when.IsZero() {
+		entry.nextRefresh = when
+	}
+	r.cacheMu.Lock()
+	r.setCacheEntry(query.Question[0].String(), entry, expire)
+	r.cacheMu.Unlock()
 	return entry
 }
 
@@ -78,8 +88,8 @@ func TestPrefetchDisabled(t *testing.T) {
 	entry, _, ok := r.cache.PeekWithExpire(key)
 	require.True(t, ok)
 	require.Nil(t, r.stopPrefetch)
+	require.Nil(t, r.prefetcher)
 	require.Nil(t, entry.query)
-	r.prefetchScan(ctx, time.Now().Add(time.Hour))
 	require.Empty(t, calls)
 
 	r.cache.SetWithExpire(key, entry, time.Now().Add(-time.Second))
@@ -97,6 +107,7 @@ func TestPrefetchHalfTTL(t *testing.T) {
 		return prefetchReply(query, uint32(300*calls), byte(calls)), nil
 	}))
 	r.prefetchQueries = true
+	scheduler := r.initPrefetch()
 	query := prefetchQuestion("ttl.test.")
 	key := query.Question[0].String()
 	_, err := r.ExchangeContext(ctx, query)
@@ -108,14 +119,14 @@ func TestPrefetchHalfTTL(t *testing.T) {
 		require.EqualValues(t, 300*i, entry.msg.Answer[0].Header().Ttl)
 		require.Equal(t, net.IPv4(192, 0, 2, byte(i)), entry.msg.Answer[0].(*D.A).A)
 		require.True(t, entry.nextRefresh.Equal(expire.Add(-time.Duration(150*i)*time.Second)))
-		r.prefetchScan(ctx, entry.nextRefresh.Add(-time.Nanosecond))
+		require.Equal(t, entry.nextRefresh, scheduler.next())
 		require.Equal(t, i, calls)
-		r.prefetchScan(ctx, entry.nextRefresh)
+		r.prefetch(ctx, key, entry)
 		require.Equal(t, i+1, calls)
 	}
 }
 
-func TestPrefetchTickerAndStop(t *testing.T) {
+func TestPrefetchTimerAndStop(t *testing.T) {
 	calls := make(chan int, 3)
 	stopped := make(chan struct{})
 	n := 0
@@ -128,7 +139,7 @@ func TestPrefetchTickerAndStop(t *testing.T) {
 		}
 		return prefetchReply(query, 2, byte(n)), nil
 	}))
-	query := prefetchQuestion("ticker.test.")
+	query := prefetchQuestion("timer.test.")
 	seedPrefetch(t, r, query, 2)
 	stop := startPrefetch(r)
 	t.Cleanup(stop)
@@ -137,6 +148,7 @@ func TestPrefetchTickerAndStop(t *testing.T) {
 	}
 	stop()
 	waitPrefetch(t, stopped)
+	require.Nil(t, r.prefetcher)
 	entry, _, ok := r.cache.PeekWithExpire(query.Question[0].String())
 	require.True(t, ok)
 	require.Equal(t, net.IPv4(192, 0, 2, 2), entry.msg.Answer[0].(*D.A).A)
@@ -160,6 +172,7 @@ func TestPrefetchRetriesOnlyAfterCooldown(t *testing.T) {
 				return prefetchReply(query, 600, 3), nil
 			})
 			r := NewResolverFromClient(upstream)
+			scheduler := r.initPrefetch()
 			if failure == "uncacheable response" {
 				r.main[0] = newRCodeClient("server_failure")
 			}
@@ -167,23 +180,23 @@ func TestPrefetchRetriesOnlyAfterCooldown(t *testing.T) {
 			key := query.Question[0].String()
 			old := seedPrefetch(t, r, query, 1)
 			_, expire, _ := r.cache.PeekWithExpire(key)
-			r.prefetchScan(ctx, expire.Add(time.Second))
+			r.prefetch(ctx, key, old)
 			retrying, expiresAfterFailure, ok := r.cache.PeekWithExpire(key)
 			require.True(t, ok)
 			require.True(t, expiresAfterFailure.Equal(expire))
 			require.Same(t, old.msg, retrying.msg)
 			require.WithinDuration(t, time.Now().Add(prefetchRetryDelay), retrying.nextRefresh, time.Second)
+			require.Equal(t, retrying.nextRefresh, scheduler.next())
 
 			r.main[0] = upstream
 			beforeRetry := calls
-			r.prefetchScan(ctx, retrying.nextRefresh.Add(-time.Nanosecond))
-			require.Equal(t, beforeRetry, calls)
-			r.prefetchScan(ctx, retrying.nextRefresh)
+			r.prefetch(ctx, key, retrying)
 			require.Equal(t, beforeRetry+1, calls)
 			fresh, newExpire, ok := r.cache.PeekWithExpire(key)
 			require.True(t, ok)
 			require.EqualValues(t, 600, fresh.msg.Answer[0].Header().Ttl)
 			require.True(t, newExpire.After(expire))
+			require.Equal(t, fresh.nextRefresh, scheduler.next())
 		})
 	}
 }
@@ -194,7 +207,7 @@ func TestPrefetchPreservesEvictionOrder(t *testing.T) {
 			r := NewResolverFromClient(prefetchTestClient(func(_ context.Context, query *D.Msg) (*D.Msg, error) {
 				return prefetchReply(query, 600, 2), nil
 			}))
-			r.cache = Config{CacheAlgorithm: algorithm, CacheMaxSize: 2}.newCache()
+			r.cache = r.newCache(Config{CacheAlgorithm: algorithm, CacheMaxSize: 2})
 			oldest := prefetchQuestion("oldest.test.")
 			newest := prefetchQuestion("newest.test.")
 			oldestKey := oldest.Question[0].String()
@@ -205,7 +218,7 @@ func TestPrefetchPreservesEvictionOrder(t *testing.T) {
 				// Leave the old entry in T1 and promote the new entry to T2.
 				r.cache.GetWithExpire(newestKey)
 			}
-			r.prefetchScan(context.Background(), old.nextRefresh)
+			r.prefetch(context.Background(), oldestKey, old)
 			entry, _, ok := r.cache.PeekWithExpire(oldestKey)
 			require.True(t, ok)
 			require.EqualValues(t, 600, entry.msg.Answer[0].Header().Ttl)
@@ -233,13 +246,13 @@ func TestPrefetchDiscardsObsoleteResults(t *testing.T) {
 					}
 					return prefetchReply(query, 600, 2), nil
 				}))
-				r.cache = Config{CacheAlgorithm: algorithm, CacheMaxSize: 1}.newCache()
+				r.cache = r.newCache(Config{CacheAlgorithm: algorithm, CacheMaxSize: 1})
 				query := prefetchQuestion("obsolete.test.")
 				key := query.Question[0].String()
 				old := seedPrefetch(t, r, query, 2)
 				go func() {
 					defer close(done)
-					r.prefetchScan(ctx, old.nextRefresh)
+					r.prefetch(ctx, key, old)
 				}()
 				waitPrefetch(t, started)
 
@@ -289,7 +302,7 @@ func TestPrefetchSharesInflightQuery(t *testing.T) {
 	old := seedPrefetch(t, r, query, 2)
 	go func() {
 		defer close(done)
-		r.prefetchScan(ctx, old.nextRefresh)
+		r.prefetch(ctx, query.Question[0].String(), old)
 	}()
 	waitPrefetch(t, started)
 
@@ -333,20 +346,23 @@ func TestPrefetchServesAndCachesClientMiss(t *testing.T) {
 						return nil, ctx.Err()
 					}
 				}))
-				r.cache = Config{CacheAlgorithm: algorithm, CacheMaxSize: 1}.newCache()
+				r.cache = r.newCache(Config{CacheAlgorithm: algorithm, CacheMaxSize: 1})
+				s := r.initPrefetch()
 				query := prefetchQuestion("shared-miss.test.")
 				key := query.Question[0].String()
 				old := seedPrefetch(t, r, query, 2)
 				go func() {
 					defer close(done)
-					r.prefetchScan(ctx, old.nextRefresh)
+					r.prefetch(ctx, key, old)
 				}()
 				waitPrefetch(t, started)
 
 				if action == "clear before miss" {
 					r.ClearCache()
 				} else {
+					r.cacheMu.Lock()
 					r.cache.GetWithExpire(key)
+					r.cacheMu.Unlock()
 					seedPrefetch(t, r, prefetchQuestion("eviction.test."), 300)
 				}
 				join := func() <-chan result {
@@ -383,12 +399,15 @@ func TestPrefetchServesAndCachesClientMiss(t *testing.T) {
 				switch action {
 				case "clear after miss":
 					require.False(t, ok)
+					require.NotContains(t, s.tasks, key)
 				case "newer entry":
 					require.Same(t, newer, entry)
+					require.Same(t, newer, s.tasks[key].entry)
 				default:
 					require.True(t, ok)
 					require.Equal(t, net.IPv4(192, 0, 2, 2), entry.msg.Answer[0].(*D.A).A)
 					require.Same(t, old.query, entry.query)
+					require.Same(t, entry, s.tasks[key].entry)
 				}
 			})
 		}
@@ -412,25 +431,38 @@ func TestPrefetchSkipsForegroundQuery(t *testing.T) {
 		}
 	}))
 	query := prefetchQuestion("foreground.test.")
-	old := seedPrefetch(t, r, query, 2)
+	key := query.Question[0].String()
+	old := seedPrefetchAt(t, r, query, 2, time.Now())
+	r.prefetchQueries = true
 	go func() {
 		_, err := r.exchangeWithoutCache(ctx, query, 0, true)
 		done <- err
 	}()
 	waitPrefetch(t, started)
-	r.prefetchScan(ctx, old.nextRefresh)
+	stop := startPrefetch(r)
+	t.Cleanup(stop)
+	require.Eventually(t, func() bool {
+		r.cacheMu.Lock()
+		defer r.cacheMu.Unlock()
+		task := r.prefetcher.tasks[key]
+		return task.index >= 0 && task.entry == old && task.when.After(old.nextRefresh)
+	}, time.Second, time.Millisecond)
 	require.EqualValues(t, 1, calls.Load())
 	close(finish)
 	require.NoError(t, waitPrefetch(t, done))
+	r.cacheMu.Lock()
+	current, _, _ := r.cache.PeekWithExpire(key)
+	next := r.prefetcher.next()
+	r.cacheMu.Unlock()
+	require.NotSame(t, old, current)
+	require.Equal(t, current.nextRefresh, next)
 }
 
 func TestPrefetchLimitsConcurrency(t *testing.T) {
 	require.Equal(t, 64, prefetchConcurrency)
 	var active, maxActive atomic.Int32
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	started := make(chan struct{}, prefetchConcurrency+2)
-	finish, done := make(chan struct{}), make(chan struct{})
+	finish := make(chan struct{}, 2)
 	r := NewResolverFromClient(prefetchTestClient(func(ctx context.Context, query *D.Msg) (*D.Msg, error) {
 		defer active.Add(-1)
 		n := active.Add(1)
@@ -443,20 +475,28 @@ func TestPrefetchLimitsConcurrency(t *testing.T) {
 		}
 		return prefetchReply(query, 600, 2), nil
 	}))
+	when := time.Now()
 	for i := 0; i < cap(started); i++ {
-		seedPrefetch(t, r, prefetchQuestion(fmt.Sprintf("worker-%d.test.", i)), 2)
+		seedPrefetchAt(t, r, prefetchQuestion(fmt.Sprintf("worker-%d.test.", i)), 2, when)
 	}
-	go func() {
-		defer close(done)
-		r.prefetchScan(ctx, time.Now().Add(time.Second))
-	}()
+	stop := startPrefetch(r)
+	t.Cleanup(stop)
 	for i := 0; i < prefetchConcurrency; i++ {
 		waitPrefetch(t, started)
 	}
-	close(finish)
-	waitPrefetch(t, done)
+	r.cacheMu.Lock()
+	pending, running := len(r.prefetcher.queue), r.prefetcher.active
+	r.cacheMu.Unlock()
+	require.Equal(t, 2, pending)
+	require.Equal(t, prefetchConcurrency, running)
+	for i := 0; i < 2; i++ {
+		finish <- struct{}{}
+		waitPrefetch(t, started)
+	}
+	stop()
 	require.EqualValues(t, prefetchConcurrency, maxActive.Load())
-	require.Len(t, started, 2)
+	require.Zero(t, active.Load())
+	require.Empty(t, started)
 }
 
 type prefetchTestDomain string
@@ -534,7 +574,7 @@ func TestPrefetchResolverPaths(t *testing.T) {
 			waitPrefetch(t, test.queries)
 			entry, _, ok := test.resolver.cache.PeekWithExpire(key)
 			require.True(t, ok)
-			test.resolver.prefetchScan(ctx, entry.nextRefresh)
+			test.resolver.prefetch(ctx, key, entry)
 			refresh := waitPrefetch(t, test.queries)
 			require.Equal(t, query.Question, refresh.Question)
 			opt := refresh.IsEdns0()
@@ -588,7 +628,7 @@ func TestPrefetchBootstrapLookupLeavesCacheOrderAndContentsAlone(t *testing.T) {
 		calls++
 		return prefetchReply(query, 600, 3), nil
 	}))
-	dependency.cache = Config{CacheMaxSize: 2}.newCache()
+	dependency.cache = dependency.newCache(Config{CacheMaxSize: 2})
 	seedPrefetch(t, dependency, bootstrap, 300)
 	seedPrefetch(t, dependency, prefetchQuestion("newer.test."), 300)
 	r := NewResolverFromClient(prefetchTestClient(func(ctx context.Context, query *D.Msg) (*D.Msg, error) {
@@ -599,16 +639,17 @@ func TestPrefetchBootstrapLookupLeavesCacheOrderAndContentsAlone(t *testing.T) {
 	}))
 
 	query := prefetchQuestion("main.test.")
+	mainKey := query.Question[0].String()
 	old := seedPrefetch(t, r, query, 2)
-	r.prefetchScan(ctx, old.nextRefresh)
+	r.prefetch(ctx, mainKey, old)
 	require.Zero(t, calls)
 	seedPrefetch(t, dependency, prefetchQuestion("third.test."), 300)
 	_, _, ok := dependency.cache.PeekWithExpire(key)
 	require.False(t, ok)
 
-	entry, _, ok := r.cache.PeekWithExpire(query.Question[0].String())
+	entry, _, ok := r.cache.PeekWithExpire(mainKey)
 	require.True(t, ok)
-	r.prefetchScan(ctx, entry.nextRefresh)
+	r.prefetch(ctx, mainKey, entry)
 	require.Equal(t, 1, calls)
 	_, _, ok = dependency.cache.PeekWithExpire(key)
 	require.False(t, ok)

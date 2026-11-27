@@ -31,7 +31,7 @@ type dnsCache interface {
 	PeekWithExpire(key string) (*cacheEntry, time.Time, bool)
 	SetWithExpire(key string, value *cacheEntry, expire time.Time)
 	Range(visit func(string, *cacheEntry))
-	ReplaceIf(key string, match func(*cacheEntry) bool, value *cacheEntry, expire time.Time)
+	ReplaceIf(key string, match func(*cacheEntry) bool, value *cacheEntry, expire time.Time) bool
 	Clear()
 }
 
@@ -72,11 +72,12 @@ type Resolver struct {
 	fallbackLazyQuery     bool
 	group                 singleflight.Group[*exchangeResult]
 	cache                 dnsCache
-	cacheMu               sync.Mutex // serializes foreground cache writes with ClearCache
+	cacheMu               sync.Mutex // serializes cache mutations with prefetch scheduling and ClearCache
 	cacheGeneration       uint64
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
 	prefetchQueries       bool
+	prefetcher            *prefetchScheduler
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -322,9 +323,14 @@ func (r *Resolver) storeExchangeResult(key string, result *exchangeResult, gener
 		entryCopy := *entry
 		entry = &entryCopy
 	}
-	r.cache.SetWithExpire(key, entry, result.expire)
+	r.setCacheEntry(key, entry, result.expire)
 	result.stored = true
 	result.storedGeneration = generation
+}
+
+func (r *Resolver) setCacheEntry(key string, entry *cacheEntry, expire time.Time) {
+	r.cache.SetWithExpire(key, entry, expire)
+	r.schedulePrefetch(key, entry)
 }
 
 func (r *Resolver) matchPolicy(m *D.Msg) []dnsClient {
@@ -461,6 +467,9 @@ func (r *Resolver) ClearCache() {
 		r.cacheMu.Lock()
 		r.cache.Clear()
 		r.cacheGeneration++
+		if r.prefetcher != nil {
+			r.prefetcher.clear()
+		}
 		r.cacheMu.Unlock()
 	}
 }
@@ -555,15 +564,15 @@ type Config struct {
 	PrefetchDomain       bool
 }
 
-func (config Config) newCache() dnsCache {
+func (r *Resolver) newCache(config Config) dnsCache {
 	if config.CacheMaxSize == 0 {
 		config.CacheMaxSize = 4096
 	}
 	switch config.CacheAlgorithm {
 	case "arc":
-		return arc.New(arc.WithSize[string, *cacheEntry](config.CacheMaxSize))
+		return arc.New(arc.WithSize[string, *cacheEntry](config.CacheMaxSize), arc.WithEvict(r.evictPrefetch))
 	default:
-		return lru.New(lru.WithSize[string, *cacheEntry](config.CacheMaxSize), lru.WithStale[string, *cacheEntry](true))
+		return lru.New(lru.WithSize[string, *cacheEntry](config.CacheMaxSize), lru.WithStale[string, *cacheEntry](true), lru.WithEvict(r.evictPrefetch))
 	}
 }
 
@@ -590,19 +599,20 @@ func (rs Resolvers) ResetConnection() {
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {
-	return &Resolver{
-		ipv6:  true,
-		main:  []dnsClient{client},
-		cache: Config{}.newCache(),
+	r := &Resolver{
+		ipv6: true,
+		main: []dnsClient{client},
 	}
+	r.cache = r.newCache(Config{})
+	return r
 }
 
 func NewResolver(config Config) (rs Resolvers) {
 	defaultResolver := &Resolver{
 		main:        transform(config.Default, nil),
-		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 	}
+	defaultResolver.cache = defaultResolver.newCache(config)
 
 	var nameServerCache []struct {
 		NameServer
@@ -671,10 +681,10 @@ func NewResolver(config Config) (rs Resolvers) {
 	r := &Resolver{
 		ipv6:        config.IPv6,
 		main:        cacheTransform(config.Main),
-		cache:       config.newCache(),
 		ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 		policy:      makePolicy(config.Policy),
 	}
+	r.cache = r.newCache(config)
 	r.defaultResolver = defaultResolver
 	rs.Resolver = r
 
@@ -682,19 +692,19 @@ func NewResolver(config Config) (rs Resolvers) {
 		rs.ProxyResolver = &Resolver{
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.ProxyServer),
-			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 			policy:      makePolicy(config.ProxyServerPolicy),
 		}
+		rs.ProxyResolver.cache = rs.ProxyResolver.newCache(config)
 	}
 
 	if len(config.DirectServer) != 0 {
 		rs.DirectResolver = &Resolver{
 			ipv6:        config.IPv6,
 			main:        cacheTransform(config.DirectServer),
-			cache:       config.newCache(),
 			ipv6Timeout: time.Duration(config.IPv6Timeout) * time.Millisecond,
 		}
+		rs.DirectResolver.cache = rs.DirectResolver.newCache(config)
 		if config.DirectFollowPolicy {
 			rs.DirectResolver.policy = r.policy
 		}

@@ -154,14 +154,16 @@ func (c *LruCache[K, V]) Range(visit func(K, V)) {
 }
 
 // ReplaceIf updates a resident entry in place if match succeeds under the cache lock.
-func (c *LruCache[K, V]) ReplaceIf(key K, match func(V) bool, value V, expires time.Time) {
+func (c *LruCache[K, V]) ReplaceIf(key K, match func(V) bool, value V, expires time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if le, ok := c.cache[key]; ok && match(le.Value.value) {
 		le.Value.value = value
 		le.Value.expires = expires.Unix()
+		return true
 	}
+	return false
 }
 
 // Exist returns if key exist in cache but not put item to the head of linked list

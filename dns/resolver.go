@@ -26,14 +26,18 @@ type dnsClient interface {
 }
 
 type dnsCache interface {
-	GetWithExpire(key string) (*D.Msg, time.Time, bool)
-	SetWithExpire(key string, value *D.Msg, expire time.Time)
+	GetWithExpire(key string) (*cacheEntry, time.Time, bool)
+	PeekWithExpire(key string) (*cacheEntry, time.Time, bool)
+	SetWithExpire(key string, value *cacheEntry, expire time.Time)
+	Range(visit func(string, *cacheEntry))
+	ReplaceIf(key string, match func(*cacheEntry) bool, value *cacheEntry, expire time.Time)
 	Clear()
 }
 
 type result struct {
-	Msg   *D.Msg
-	Error error
+	Msg       *D.Msg
+	Cacheable bool
+	Error     error
 }
 
 type Resolver struct {
@@ -48,6 +52,7 @@ type Resolver struct {
 	cache                 dnsCache
 	policy                []dnsPolicy
 	defaultResolver       *Resolver
+	prefetchQueries       bool
 }
 
 func (r *Resolver) LookupIPPrimaryIPv4(ctx context.Context, host string) (ips []netip.Addr, err error) {
@@ -153,9 +158,10 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 	if len(m.Question) == 0 {
 		return nil, errors.New("should have one question at least")
 	}
+	prefetch := ctx.Value(prefetchContextKey{}) != nil
 	continueFetch := false
 	defer func() {
-		if continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if !prefetch && (continueFetch || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			go func() {
 				ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 				defer cancel()
@@ -166,8 +172,14 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 
 	q := m.Question[0]
 	domain := msgToDomain(m)
-	msg, expireTime, hit := getMsgFromCache(r.cache, q)
+	get := r.cache.GetWithExpire
+	if prefetch {
+		// Upstream dialing can resolve a nameserver or proxy hostname.
+		get = r.cache.PeekWithExpire
+	}
+	entry, expireTime, hit := get(q.String())
 	if hit {
+		msg = entry.msg.Copy()
 		log.Debugln("[DNS] cache hit %s --> %s, expire at %s", domain, msgToLogString(msg), expireTime.Format("2006-01-02 15:04:05"))
 		now := time.Now()
 		if expireTime.Before(now) {
@@ -179,7 +191,21 @@ func (r *Resolver) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg, e
 		}
 		return
 	}
+	if prefetch {
+		msg, _, err = r.exchangeUpstream(ctx, m)
+		return
+	}
 	return r.exchangeWithoutCache(ctx, m)
+}
+
+func (r *Resolver) exchangeUpstream(ctx context.Context, m *D.Msg) (*D.Msg, bool, error) {
+	if isIPRequest(m.Question[0]) {
+		return r.ipExchange(ctx, m)
+	}
+	if matched := r.matchPolicy(m); len(matched) != 0 {
+		return batchExchange(ctx, matched, m)
+	}
+	return batchExchange(ctx, r.main, m)
 }
 
 // ExchangeWithoutCache a batch of dns request, and it do NOT GET from cache
@@ -191,32 +217,27 @@ func (r *Resolver) exchangeWithoutCache(ctx context.Context, m *D.Msg) (msg *D.M
 	fn := func() (result *D.Msg, err error) {
 		ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout) // reset timeout in singleflight
 		defer cancel()
-		cache := false
-
-		defer func() {
-			if err != nil {
-				result = &D.Msg{}
-				result.Opcode = retryNum
-				retryNum++
-				return
-			}
-
-			if cache {
-				putMsgToCache(r.cache, q, result)
-			}
-		}()
-
-		isIPReq := isIPRequest(q)
-		if isIPReq {
-			cache = true
-			return r.ipExchange(ctx, m)
+		var query *D.Msg
+		if r.prefetchQueries {
+			query = m.Copy()
 		}
 
-		if matched := r.matchPolicy(m); len(matched) != 0 {
-			result, cache, err = batchExchange(ctx, matched, m)
+		result, cacheable, err := r.exchangeUpstream(ctx, m)
+		if err != nil {
+			result = &D.Msg{}
+			result.Opcode = retryNum
+			retryNum++
 			return
 		}
-		result, cache, err = batchExchange(ctx, r.main, m)
+		// Keep the original optimistic caching behavior for IP lookups.
+		if !cacheable {
+			query = nil
+		}
+		if cacheable || isIPRequest(q) {
+			if entry, expire := newCacheEntry(q, result, query); entry != nil {
+				r.cache.SetWithExpire(q.String(), entry, expire)
+			}
+		}
 		return
 	}
 
@@ -296,25 +317,24 @@ func (r *Resolver) shouldOnlyQueryFallback(m *D.Msg) bool {
 	return false
 }
 
-func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err error) {
+func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (*D.Msg, bool, error) {
 	if matched := r.matchPolicy(m); len(matched) != 0 {
 		res := <-r.asyncExchange(ctx, matched, m)
-		return res.Msg, res.Error
+		return res.Msg, res.Cacheable, res.Error
 	}
 
 	onlyFallback := r.shouldOnlyQueryFallback(m)
 
 	if onlyFallback {
 		res := <-r.asyncExchange(ctx, r.fallback, m)
-		return res.Msg, res.Error
+		return res.Msg, res.Cacheable, res.Error
 	}
 
 	msgCh := r.asyncExchange(ctx, r.main, m)
 
 	if r.fallback == nil { // directly return if no fallback servers are available
 		res := <-msgCh
-		msg, err = res.Msg, res.Error
-		return
+		return res.Msg, res.Cacheable, res.Error
 	}
 
 	var fallbackMsg <-chan *result
@@ -328,8 +348,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 				return !r.shouldIPFallback(ip)
 			})
 			if shouldNotFallback {
-				msg, err = res.Msg, res.Error // no need to wait for fallback result
-				return
+				return res.Msg, res.Cacheable, res.Error // no need to wait for fallback result
 			}
 		}
 	}
@@ -338,8 +357,7 @@ func (r *Resolver) ipExchange(ctx context.Context, m *D.Msg) (msg *D.Msg, err er
 		fallbackMsg = r.asyncExchange(ctx, r.fallback, m)
 	}
 	res = <-fallbackMsg
-	msg, err = res.Msg, res.Error
-	return
+	return res.Msg, res.Cacheable, res.Error
 }
 
 func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (ips []netip.Addr, err error) {
@@ -376,8 +394,8 @@ func (r *Resolver) lookupIP(ctx context.Context, host string, dnsType uint16) (i
 func (r *Resolver) asyncExchange(ctx context.Context, client []dnsClient, msg *D.Msg) <-chan *result {
 	ch := make(chan *result, 1)
 	go func() {
-		res, _, err := batchExchange(ctx, client, msg)
-		ch <- &result{Msg: res, Error: err}
+		res, cacheable, err := batchExchange(ctx, client, msg)
+		ch <- &result{Msg: res, Cacheable: cacheable, Error: err}
 	}()
 	return ch
 }
@@ -483,6 +501,7 @@ type Config struct {
 	ProxyServerPolicy    []Policy
 	CacheAlgorithm       string
 	CacheMaxSize         int
+	PrefetchDomain       bool
 }
 
 func (config Config) newCache() dnsCache {
@@ -491,9 +510,9 @@ func (config Config) newCache() dnsCache {
 	}
 	switch config.CacheAlgorithm {
 	case "arc":
-		return arc.New(arc.WithSize[string, *D.Msg](config.CacheMaxSize))
+		return arc.New(arc.WithSize[string, *cacheEntry](config.CacheMaxSize))
 	default:
-		return lru.New(lru.WithSize[string, *D.Msg](config.CacheMaxSize), lru.WithStale[string, *D.Msg](true))
+		return lru.New(lru.WithSize[string, *cacheEntry](config.CacheMaxSize), lru.WithStale[string, *cacheEntry](true))
 	}
 }
 
@@ -501,12 +520,16 @@ type Resolvers struct {
 	*Resolver
 	ProxyResolver  *Resolver
 	DirectResolver *Resolver
+	stopPrefetch   func()
 }
 
 func (rs Resolvers) ClearCache() {
 	rs.Resolver.ClearCache()
 	rs.ProxyResolver.ClearCache()
 	rs.DirectResolver.ClearCache()
+	if rs.stopPrefetch != nil {
+		rs.defaultResolver.ClearCache()
+	}
 }
 
 func (rs Resolvers) ResetConnection() {
@@ -633,6 +656,15 @@ func NewResolver(config Config) (rs Resolvers) {
 		r.fallbackLazyQuery = config.FallbackLazyQuery
 	}
 
+	if config.PrefetchDomain {
+		resolvers := []*Resolver{rs.Resolver, rs.ProxyResolver, rs.DirectResolver, defaultResolver}
+		for _, r := range resolvers {
+			if r != nil {
+				r.prefetchQueries = true
+			}
+		}
+		rs.stopPrefetch = startPrefetch(resolvers...)
+	}
 	return
 }
 

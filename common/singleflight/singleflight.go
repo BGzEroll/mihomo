@@ -118,6 +118,25 @@ func (g *Group[T]) Do(key string, fn func() (T, error)) (v T, err error, shared 
 	return c.val, c.err, c.dups > 0
 }
 
+// DoIfIdle executes fn synchronously if there is no call for key.
+// Other callers can still join the new call through Do or DoChan.
+func (g *Group[T]) DoIfIdle(key string, fn func() (T, error)) {
+	g.mu.Lock()
+	if _, ok := g.m[key]; ok {
+		g.mu.Unlock()
+		return
+	}
+	if g.m == nil {
+		g.m = make(map[string]*call[T])
+	}
+	c := new(call[T])
+	c.wg.Add(1)
+	g.m[key] = c
+	g.mu.Unlock()
+
+	g.doCall(c, key, fn)
+}
+
 // DoChan is like Do but returns a channel that will receive the
 // results when they are ready.
 //

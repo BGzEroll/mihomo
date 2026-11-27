@@ -43,6 +43,7 @@ import (
 )
 
 var mux sync.Mutex
+var stopSystemDNSPrefetch func()
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -84,6 +85,7 @@ func ParseWithBytes(buf []byte) (*config.Config, error) {
 func ApplyConfig(cfg *config.Config, force bool) {
 	mux.Lock()
 	defer mux.Unlock()
+	stopDNSPrefetch()
 	log.SetLevel(cfg.General.LogLevel)
 
 	tunnel.OnSuspend()
@@ -263,7 +265,11 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 		DirectFollowPolicy:   c.DirectFollowPolicy,
 		CacheAlgorithm:       c.CacheAlgorithm,
 		CacheMaxSize:         c.CacheMaxSize,
+		PrefetchDomain:       c.PrefetchDomain,
 	})
+	if c.PrefetchDomain {
+		stopSystemDNSPrefetch = dns.StartSystemPrefetch()
+	}
 	m := dns.NewEnhancer(dns.EnhancerConfig{
 		IPv6:                 ipv6,
 		EnhancedMode:         c.EnhancedMode,
@@ -302,6 +308,16 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
 	dns.ReCreateServer(c.Listen, lc, s)
+}
+
+func stopDNSPrefetch() {
+	if old, ok := resolver.DefaultResolver.(dns.Resolvers); ok {
+		old.StopPrefetch()
+	}
+	if stopSystemDNSPrefetch != nil {
+		stopSystemDNSPrefetch()
+		stopSystemDNSPrefetch = nil
+	}
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
@@ -531,6 +547,9 @@ func updateIPTables(cfg *config.Config) {
 }
 
 func Shutdown() {
+	mux.Lock()
+	defer mux.Unlock()
+	stopDNSPrefetch()
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

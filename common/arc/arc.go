@@ -135,6 +135,40 @@ func (a *ARC[K, V]) GetWithExpire(key K) (V, time.Time, bool) {
 	return ent.value, time.Unix(ent.expires, 0), true
 }
 
+// PeekWithExpire reads a resident entry without recording an access.
+func (a *ARC[K, V]) PeekWithExpire(key K) (V, time.Time, bool) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	if ent, ok := a.cache[key]; ok && !ent.ghost {
+		return ent.value, time.Unix(ent.expires, 0), true
+	}
+	return lo.Empty[V](), time.Time{}, false
+}
+
+// Range visits resident entries without recording accesses. Visit runs under the cache lock.
+func (a *ARC[K, V]) Range(visit func(K, V)) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	for key, ent := range a.cache {
+		if !ent.ghost {
+			visit(key, ent.value)
+		}
+	}
+}
+
+// ReplaceIf updates a resident entry in place if match succeeds under the cache lock.
+func (a *ARC[K, V]) ReplaceIf(key K, match func(V) bool, value V, expires time.Time) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	if ent, ok := a.cache[key]; ok && !ent.ghost && match(ent.value) {
+		ent.value = value
+		ent.expires = expires.Unix()
+	}
+}
+
 // Len determines the number of currently cached entries.
 // This method is side-effect free in the sense that it does not attempt to optimize random cache access.
 func (a *ARC[K, V]) Len() int {

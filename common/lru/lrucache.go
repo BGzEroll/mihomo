@@ -132,6 +132,38 @@ func (c *LruCache[K, V]) GetWithExpire(key K) (V, time.Time, bool) {
 	return el.value, time.Unix(el.expires, 0), true
 }
 
+// PeekWithExpire reads a resident entry without recording an access.
+func (c *LruCache[K, V]) PeekWithExpire(key K) (V, time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if le, ok := c.cache[key]; ok {
+		return le.Value.value, time.Unix(le.Value.expires, 0), true
+	}
+	return lo.Empty[V](), time.Time{}, false
+}
+
+// Range visits resident entries without recording accesses. Visit runs under the cache lock.
+func (c *LruCache[K, V]) Range(visit func(K, V)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for key, le := range c.cache {
+		visit(key, le.Value.value)
+	}
+}
+
+// ReplaceIf updates a resident entry in place if match succeeds under the cache lock.
+func (c *LruCache[K, V]) ReplaceIf(key K, match func(V) bool, value V, expires time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if le, ok := c.cache[key]; ok && match(le.Value.value) {
+		le.Value.value = value
+		le.Value.expires = expires.Unix()
+	}
+}
+
 // Exist returns if key exist in cache but not put item to the head of linked list
 func (c *LruCache[K, V]) Exist(key K) bool {
 	c.mu.Lock()

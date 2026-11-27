@@ -118,11 +118,22 @@ func TestPrefetchHalfTTL(t *testing.T) {
 		require.True(t, ok)
 		require.EqualValues(t, 300*i, entry.msg.Answer[0].Header().Ttl)
 		require.Equal(t, net.IPv4(192, 0, 2, byte(i)), entry.msg.Answer[0].(*D.A).A)
-		require.True(t, entry.nextRefresh.Equal(expire.Add(-time.Duration(150*i)*time.Second)))
+		require.True(t, entry.nextRefresh.Add(time.Duration(150*i)*time.Second).Truncate(time.Second).Equal(expire))
 		require.Equal(t, entry.nextRefresh, scheduler.next())
 		require.Equal(t, i, calls)
 		r.prefetch(ctx, key, entry)
 		require.Equal(t, i+1, calls)
+	}
+}
+
+func TestPrefetchShortTTLKeepsFractionalDeadline(t *testing.T) {
+	query := prefetchQuestion("short-ttl.test.")
+	for _, ttl := range []uint32{1, 2} {
+		before := time.Now()
+		entry, expire := newCacheEntry(query.Question[0], prefetchReply(query, ttl, 1), query)
+		halfTTL := time.Duration(ttl) * time.Second / 2
+		require.Equal(t, halfTTL, expire.Sub(entry.nextRefresh))
+		require.False(t, entry.nextRefresh.Before(before.Add(halfTTL)))
 	}
 }
 
